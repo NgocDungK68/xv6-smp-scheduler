@@ -164,6 +164,14 @@ sched_select_cpu(struct proc *p)
   if (eligible == 0)
     return -1;
 
+  // A single eligible CPU needs no Run Queue load comparison.
+  if ((eligible & (eligible - 1U)) == 0) {
+    for (int id = 0; id < NCPU; id++) {
+      if (eligible & (1U << id))
+        return id;
+    }
+  }
+
   int current = cpuid();
 
   // A yielding process stays local when its affinity still allows it.

@@ -139,12 +139,9 @@ loadbalance_run(int coordinator_cpu, uint online_mask, uint now_ticks)
     }
   }
 
-  acquire(&lb_lock);
-  lb_stats.affinity_skips += affinity_skips;
-  release(&lb_lock);
-
   if (best_proc == 0) {
     acquire(&lb_lock);
+    lb_stats.affinity_skips += affinity_skips;
     if (saw_imbalance)
       lb_stats.no_eligible_pair++;
     else
@@ -163,19 +160,19 @@ loadbalance_run(int coordinator_cpu, uint online_mask, uint now_ticks)
 
   release(&best_proc->lock);
 
-  if (transferred == 0) {
-    acquire(&lb_lock);
-    lb_stats.migrations += LB_MAX_MOVES_PER_RUN;
-    lb_pair_cursor = (uint)(best_dst + 1) % NCPU;
-    release(&lb_lock);
-    return LB_MAX_MOVES_PER_RUN;
-  }
-
+  // Record the result using one short critical section.
   acquire(&lb_lock);
-  lb_stats.stale_candidates++;
-  lb_pair_cursor = (start + 1U) % NCPU;
+  lb_stats.affinity_skips += affinity_skips;
+  if (transferred == 0) {
+    // One rq_transfer() can migrate at most one process.
+    lb_stats.migrations++;
+    lb_pair_cursor = (uint)(best_dst + 1) % NCPU;
+  } else {
+    lb_stats.stale_candidates++;
+    lb_pair_cursor = (start + 1U) % NCPU;
+  }
   release(&lb_lock);
-  return 0;
+  return transferred == 0 ? 1 : 0;
 }
 
 int
