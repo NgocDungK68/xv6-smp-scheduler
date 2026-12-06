@@ -200,6 +200,7 @@ UPROGS += $U/_schedstatstest
 # Module 3 tests and benchmarks
 UPROGS += $U/_testbalance
 UPROGS += $U/_schedcont
+UPROGS += $U/_ws_lb_test
 
 fs.img: mkfs/mkfs README $(UPROGS)
 	mkfs/mkfs fs.img README $(UPROGS)
