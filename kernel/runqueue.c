@@ -14,7 +14,7 @@ struct runqueue {
   int head;
   int tail;
   int count;
-};
+} __attribute__((aligned(64)));
 
 static struct runqueue runqueues[NCPU];
 

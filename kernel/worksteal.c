@@ -91,8 +91,11 @@ worksteal_try(int thief_cpu, uint online_mask)
   int start;
   int moved = 0;
   int done = 0; // set when the whole search must stop (dst got work)
+  int next;
 
   uint skipped = 0;
+  uint attempts = 0;
+  uint stale = 0;
 
   if (!ws_initialized || thief_cpu < 0 || thief_cpu >= NCPU)
     return -1;
@@ -105,11 +108,11 @@ worksteal_try(int thief_cpu, uint online_mask)
   if (rq_length(thief_cpu) != 0)
     return 0;
 
-  // Read the next victim starting position.
+  // Read the current victim cursor. Publish updated stats once at the end.
   acquire(&ws_lock);
-  ws_stats[thief_cpu].searches++;
   start = (int)next_victim[thief_cpu];
   release(&ws_lock);
+  next = (start + 1) % NCPU;
 
   // --------------------------------------------------
   // STEP 1: Find and rank eligible victim CPUs.
@@ -155,11 +158,7 @@ worksteal_try(int thief_cpu, uint online_mask)
     norder++;
   }
 
-  // Update affinity statistics and rotate victim selection.
-  acquire(&ws_lock);
-  ws_stats[thief_cpu].affinity_skips += skipped;
-  next_victim[thief_cpu] = (uint)(start + 1) % NCPU;
-  release(&ws_lock);
+  // Defer stats/cursor updates until all migration attempts have finished.
 
   // --------------------------------------------------
   // STEP 2: Try stealing from ranked victim CPUs.
@@ -194,16 +193,13 @@ worksteal_try(int thief_cpu, uint online_mask)
       if (!attempted)
         continue;
 
-      acquire(&ws_lock);
-      ws_stats[thief_cpu].attempts++;
+      attempts++;
       if (result == RQ_STEAL_OK) {
-        ws_stats[thief_cpu].successes++;
         // Next search starts from the CPU after the victim that gave work.
-        next_victim[thief_cpu] = (uint)(victim + 1) % NCPU;
+        next = (victim + 1) % NCPU;
       } else if (result == RQ_STEAL_INELIGIBLE || result == RQ_STEAL_STALE) {
-        ws_stats[thief_cpu].stale_candidates++;
+        stale++;
       }
-      release(&ws_lock);
 
       if (result == RQ_STEAL_OK) {
         // Only steal one process per invocation.
@@ -223,14 +219,18 @@ worksteal_try(int thief_cpu, uint online_mask)
   }
 
   // --------------------------------------------------
-  // STEP 3: Update failed search statistics.
+  // STEP 3: Publish statistics and cursor in one critical section.
   // --------------------------------------------------
-
-  if (!moved) {
-    acquire(&ws_lock);
+  acquire(&ws_lock);
+  ws_stats[thief_cpu].searches++;
+  ws_stats[thief_cpu].attempts += attempts;
+  ws_stats[thief_cpu].successes += moved;
+  ws_stats[thief_cpu].affinity_skips += skipped;
+  ws_stats[thief_cpu].stale_candidates += stale;
+  if (!moved)
     ws_stats[thief_cpu].failed_searches++;
-    release(&ws_lock);
-  }
+  next_victim[thief_cpu] = (uint)next;
+  release(&ws_lock);
 
   return moved;
 }
