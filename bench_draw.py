@@ -12,11 +12,18 @@ Examples:
     python3 bench_draw.py --install --workload cpu,alloc,fork,pingpong,burst \
         --cpus 1-8 --runs 5 --resume --keep-going
 
+    python3 bench_draw.py --ipi --workload cpu,fork,pingpong,burst \
+        --cpus 1-4 --runs 5 --out bench_ipi
+
     python3 bench_draw.py --stock ~/xv6-stock --mod .
 
     python3 bench_draw.py --plot-only --csv bench_out/results.csv
 
 Notes:
+- Kernels are interleaved per CPU count (stock then modified at each N) to
+  reduce host thermal/load drift between kernels.
+- Use --ipi to build and run the modified kernel with IPI=1 (-DIPI_WAKEUP and
+  QEMU virt,aclint=on).
 - Same-N speedup is T_stock(N) / T_modified(N).
 - Per-kernel scalability is T_kernel(1) / T_kernel(N).
 - Time is measured in xv6 ticks. Use sufficiently large workloads to avoid
@@ -194,11 +201,32 @@ def check_installed(kernel_dir: Path) -> None:
         )
 
 
-def prebuild_kernel(kernel_dir: Path, make_cmd: str, toolprefix: str | None) -> None:
+def prebuild_kernel(
+    kernel_dir: Path,
+    make_cmd: str,
+    toolprefix: str | None,
+    make_vars: list[str] | None = None,
+    clean_first: bool = False,
+) -> None:
     """Build kernel/kernel and fs.img once before running QEMU loops."""
+    extra_vars = list(make_vars or [])
+    if clean_first:
+        clean_cmd = [make_cmd, "clean"]
+        log(f"[build] {' '.join(clean_cmd)} trong {kernel_dir} ...")
+        clean_res = subprocess.run(
+            clean_cmd,
+            cwd=kernel_dir,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        if clean_res.returncode != 0:
+            raise SystemExit(f"Lỗi clean trong {kernel_dir}:\n{clean_res.stdout[-2000:]}")
+
     cmd = [make_cmd, "-j", str(available_host_cpus()), "kernel/kernel", "fs.img"]
     if toolprefix:
         cmd.append(f"TOOLPREFIX={toolprefix}")
+    cmd.extend(extra_vars)
     log(f"[build] {' '.join(cmd)} trong {kernel_dir} ...")
     res = subprocess.run(
         cmd,
@@ -243,6 +271,7 @@ def run_qemu_batch(
     run_timeout: int,
     idle_timeout: int,
     make_cmd: str = "make",
+    make_vars: list[str] | None = None,
 ) -> list[tuple[str, str, float, str | None]]:
     """Boot QEMU once for (kernel, ncpu) and run multiple workloads sequentially.
 
@@ -251,6 +280,8 @@ def run_qemu_batch(
     cmd = [make_cmd, "qemu", f"CPUS={ncpu}"]
     if toolprefix:
         cmd.append(f"TOOLPREFIX={toolprefix}")
+    if make_vars:
+        cmd.extend(make_vars)
 
     try:
         process = subprocess.Popen(
@@ -463,7 +494,7 @@ def validate_batch_rows(
 
 def do_run(
     args: argparse.Namespace,
-    kernels: list[tuple[str, Path]],
+    kernels: list[tuple[str, Path, list[str], bool]],
     workloads: list[str],
     cpus: list[int],
     csv_path: Path,
@@ -487,6 +518,22 @@ def do_run(
         done = set()
         mode = "w"
 
+    # Prebuild every kernel once up front before interleaving QEMU runs per CPU count.
+    for kernel_name, kernel_dir, make_vars, clean_first in kernels:
+        has_pending = any(
+            (kernel_name, workload, ncpu) not in done
+            for ncpu in cpus
+            for workload in workloads
+        )
+        if has_pending:
+            prebuild_kernel(
+                kernel_dir,
+                args.make,
+                args.toolprefix,
+                make_vars=make_vars,
+                clean_first=clean_first,
+            )
+
     failures: list[tuple[str, str]] = []
     with csv_path.open(mode, newline="") as output_file:
         writer = csv.writer(output_file, lineterminator="\n")
@@ -494,10 +541,9 @@ def do_run(
             writer.writerow(FIELDS)
             output_file.flush()
 
-        for kernel_name, kernel_dir in kernels:
-            prebuild_kernel(kernel_dir, args.make, args.toolprefix)
-
-            for ncpu in cpus:
+        # Interleave kernels at each CPU count so host drift affects both equally.
+        for ncpu in cpus:
+            for kernel_name, kernel_dir, make_vars, _ in kernels:
                 pending: list[tuple[str, str]] = []
                 for workload in workloads:
                     key = (kernel_name, workload, ncpu)
@@ -513,7 +559,8 @@ def do_run(
                     continue
 
                 w_list = ",".join(w for w, _ in pending)
-                log(f"[{kernel_name}] boot QEMU cpus={ncpu} -> chạy [{w_list}] ...")
+                vars_note = f" ({' '.join(make_vars)})" if make_vars else ""
+                log(f"[{kernel_name}]{vars_note} boot QEMU cpus={ncpu} -> chạy [{w_list}] ...")
 
                 batch_results = run_qemu_batch(
                     kernel_dir,
@@ -524,6 +571,7 @@ def do_run(
                     args.run_timeout,
                     args.idle_timeout,
                     args.make,
+                    make_vars=make_vars,
                 )
 
                 for workload, console, wall_s, error in batch_results:
@@ -608,6 +656,7 @@ def do_plot(
     stock_name: str,
     mod_name: str,
     host_cores: int | None,
+    ipi_enabled: bool = False,
 ) -> None:
     import matplotlib
 
@@ -618,7 +667,8 @@ def do_plot(
     out_dir.mkdir(parents=True, exist_ok=True)
     summary: list[dict] = []
     colors = {stock_name: "tab:blue", mod_name: "tab:orange"}
-    labels = {stock_name: "Stock xv6", mod_name: "Modified (SMP)"}
+    mod_label = "Modified (SMP + IPI)" if ipi_enabled else "Modified (SMP)"
+    labels = {stock_name: "Stock xv6", mod_name: mod_label}
 
     for workload in sorted(data):
         per_kernel = data[workload]
@@ -802,7 +852,7 @@ def do_plot(
                 fontsize=8,
             )
 
-        fig.suptitle(f"Stock vs Modified xv6 - workload '{workload}'")
+        fig.suptitle(f"Stock vs {mod_label} xv6 - workload '{workload}'")
         fig.tight_layout(rect=(0, 0.045, 1, 0.96))
         image_path = out_dir / f"bench_{workload}.png"
         fig.savefig(image_path, dpi=150)
@@ -831,7 +881,7 @@ def do_plot(
             )
         axis.axhline(1, color="black", linestyle="--", linewidth=1)
         axis.set(
-            title="Same-N speedup: Stock / Modified (all workloads)",
+            title=f"Same-N speedup: Stock / {mod_label} (all workloads)",
             xlabel="CPUs",
             ylabel=">1: modified is faster",
         )
@@ -894,6 +944,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--toolprefix", default=None, help="ví dụ riscv64-linux-gnu-")
     parser.add_argument("--make", default="make", help="lệnh make, ví dụ gmake")
+    parser.add_argument(
+        "--ipi",
+        action="store_true",
+        help="build và chạy kernel Modified với IPI=1 (-DIPI_WAKEUP, virt,aclint=on)",
+    )
     parser.add_argument(
         "--install",
         action="store_true",
@@ -958,13 +1013,15 @@ def main() -> None:
             else:
                 check_installed(directory)
 
-        do_run(
-            args,
-            [(args.stock_name, stock_dir), (args.mod_name, mod_dir)],
-            workloads,
-            cpus,
-            csv_path,
-        )
+        mod_make_vars = ["IPI=1"] if args.ipi else []
+        # Clean the modified tree before rebuilding when --ipi is set so object
+        # files previously compiled without -DIPI_WAKEUP are not reused.
+        kernels = [
+            (args.stock_name, stock_dir, [], False),
+            (args.mod_name, mod_dir, mod_make_vars, args.ipi),
+        ]
+
+        do_run(args, kernels, workloads, cpus, csv_path)
 
     do_plot(
         csv_path,
@@ -972,6 +1029,7 @@ def main() -> None:
         args.stock_name,
         args.mod_name,
         args.host_cores or available_host_cpus(),
+        ipi_enabled=args.ipi,
     )
 
 
